@@ -92,7 +92,10 @@ space, so you can see how much room is left. The picked capture card is saved
 in `/var/lib/audio-player/capture_device.json`. At the `INFO` level the log
 shows `switched to Capture mode`, `capturing from the <id> sound card
 (48000 Hz, <n> ch)`, `recording to <file>` and `saved recording <file>`. Recordings can be deleted from the page (swipe
-the row left); that logs `deleted <file>`.
+the row left); that logs `deleted <file>`. While in Capture mode you can
+also listen from another computer: open
+`http://<device-ip>:3000/api/capture/live.wav` in VLC or run
+`ffplay http://<device-ip>:3000/api/capture/live.wav`.
 
 **Log level:** a normal install (`deploy/install.sh`) sets the service to
 `RUST_LOG=error`, so only failures are logged - the lines above stay

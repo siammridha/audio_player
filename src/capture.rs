@@ -1,10 +1,10 @@
 //! Capture mode: reads sound from a capture card, hands it to the playback
-//! thread so it can be heard live, and writes it to a WAV file while
-//! recording.
+//! thread so it can be heard live, streams it to network listeners, and
+//! writes it to a WAV file while recording.
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -28,6 +28,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// dropped. Keeps the live delay short if the two cards' clocks drift.
 const LIVE_QUEUE_PERIODS: usize = 8;
 const LIVE_WAIT: Duration = Duration::from_millis(20);
+/// About one second of sound per network listener. A listener that falls
+/// further behind loses periods instead of holding up the capture.
+const LISTENER_QUEUE_PERIODS: usize = 48;
 const SILENCE_FRAMES: usize = 256;
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// hound writes a plain 44-byte header for 16-bit PCM with 1 or 2 channels.
@@ -52,8 +55,10 @@ enum Cmd {
 #[derive(Default)]
 struct Shared {
     card: Mutex<Option<OutputDevice>>,
-    /// Rate and channel count of the open card.
+    /// Rate and channel count of the open card. Locked before `listeners`,
+    /// so no listener is added for a card that is being closed.
     format: Mutex<Option<(u32, u16)>>,
+    listeners: Mutex<Vec<mpsc::SyncSender<Vec<i16>>>>,
     level_bits: AtomicU32,
     /// Name of the file being recorded.
     recording: Mutex<Option<String>>,
@@ -137,6 +142,16 @@ impl Session {
         if self.cmd_tx.send(Cmd::Stop(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(STOP_TIMEOUT);
         }
+    }
+
+    /// A copy of the live sound for a network listener, or `None` while no
+    /// card is open. Ends when the card is closed.
+    pub fn listen(&self) -> Option<LiveStream> {
+        let format = self.shared.format.lock().unwrap();
+        let (rate, channels) = (*format)?;
+        let (tx, rx) = mpsc::sync_channel(LISTENER_QUEUE_PERIODS);
+        self.shared.listeners.lock().unwrap().push(tx);
+        Some(LiveStream { rate, channels, rx })
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -229,7 +244,11 @@ fn run(
         );
 
         *shared.card.lock().unwrap() = None;
-        *shared.format.lock().unwrap() = None;
+        {
+            let mut format = shared.format.lock().unwrap();
+            *format = None;
+            shared.listeners.lock().unwrap().clear();
+        }
         shared.level_bits.store(0, Ordering::Relaxed);
         finish(shared, recording.take());
         match exit {
@@ -294,6 +313,7 @@ fn read_loop(
         shared.level_bits.store(level.to_bits(), Ordering::Relaxed);
 
         let _ = live_tx.try_send(samples.to_vec());
+        send_to_listeners(&shared.listeners, samples);
 
         if let Some(r) = recording.as_mut() {
             let written = samples.iter().try_for_each(|&s| r.writer.write_sample(s));
@@ -323,6 +343,17 @@ fn read_loop(
             }
         }
     }
+}
+
+/// Gives each listener a copy, skipping ones whose queue is full and
+/// forgetting ones that have gone away.
+fn send_to_listeners(listeners: &Mutex<Vec<mpsc::SyncSender<Vec<i16>>>>, samples: &[i16]) {
+    listeners.lock().unwrap().retain(|tx| {
+        !matches!(
+            tx.try_send(samples.to_vec()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        )
+    });
 }
 
 /// Finishes the file and clears the recording from the status.
@@ -496,6 +527,50 @@ impl Source for LiveSource {
     }
 }
 
+/// One network listener's copy of the live sound: 16-bit samples, in
+/// periods, at this rate and channel count.
+pub struct LiveStream {
+    pub rate: u32,
+    pub channels: u16,
+    pub rx: mpsc::Receiver<Vec<i16>>,
+}
+
+impl LiveStream {
+    /// Writes a WAV header, then the sound as it arrives, until the source
+    /// ends or `out` fails.
+    pub fn write_wav(self, out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(&stream_wav_header(self.rate, self.channels))?;
+        out.flush()?;
+        for samples in self.rx {
+            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// A 16-bit PCM WAV header whose sizes are left at their largest value,
+/// which players read as "length unknown, keep reading".
+fn stream_wav_header(rate: u32, channels: u16) -> [u8; WAV_HEADER_BYTES as usize] {
+    let block_align = channels * 2;
+    let mut h = [0u8; WAV_HEADER_BYTES as usize];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    h[28..32].copy_from_slice(&(rate * block_align as u32).to_le_bytes());
+    h[32..34].copy_from_slice(&block_align.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +625,68 @@ mod tests {
         drop(tx);
         let rest: Vec<f32> = source.by_ref().collect();
         assert_eq!(rest.len(), SILENCE_FRAMES - 1);
+    }
+
+    #[test]
+    fn stream_header_matches_the_one_hound_writes() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut file = io::Cursor::new(Vec::new());
+        hound::WavWriter::new(&mut file, spec).unwrap().finalize().unwrap();
+        let from_hound = file.into_inner();
+
+        let ours = stream_wav_header(48_000, 2);
+        assert_eq!(&ours[..4], &from_hound[..4]);
+        assert_eq!(&ours[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(&ours[8..40], &from_hound[8..40]);
+        assert_eq!(&ours[40..44], &u32::MAX.to_le_bytes());
+    }
+
+    #[test]
+    fn listeners_get_samples_and_closed_ones_are_dropped() {
+        let listeners = Mutex::new(Vec::new());
+        let (tx, open) = mpsc::sync_channel(1);
+        listeners.lock().unwrap().push(tx);
+        let (tx, closed) = mpsc::sync_channel(1);
+        listeners.lock().unwrap().push(tx);
+        drop(closed);
+
+        send_to_listeners(&listeners, &[1, 2]);
+        assert_eq!(open.try_recv().unwrap(), vec![1, 2]);
+        assert_eq!(listeners.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_full_listener_loses_samples_but_is_kept() {
+        let listeners = Mutex::new(Vec::new());
+        let (tx, rx) = mpsc::sync_channel(1);
+        listeners.lock().unwrap().push(tx);
+
+        send_to_listeners(&listeners, &[1]);
+        // Returns at once even though the queue is full.
+        send_to_listeners(&listeners, &[2]);
+        assert_eq!(listeners.lock().unwrap().len(), 1);
+        assert_eq!(rx.try_recv().unwrap(), vec![1]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn write_wav_sends_the_header_then_the_samples_until_the_source_ends() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(vec![1, -2]).unwrap();
+        drop(tx);
+        let stream = LiveStream {
+            rate: 48_000,
+            channels: 1,
+            rx,
+        };
+        let mut out = Vec::new();
+        stream.write_wav(&mut out).unwrap();
+        assert_eq!(&out[..44], &stream_wav_header(48_000, 1));
+        assert_eq!(&out[44..], &[1, 0, 0xfe, 0xff]);
     }
 }

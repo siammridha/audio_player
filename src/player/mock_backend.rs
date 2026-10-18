@@ -1,15 +1,18 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{
     CaptureStatus, Mode, OutputChoice, OutputDevice, PersistedState, Player, PlayerStatus,
 };
+use crate::capture::LiveStream;
 use crate::library;
 
 /// The format the mock pretends to record in.
 const MOCK_RATE: u32 = 48_000;
 const MOCK_CHANNELS: u16 = 2;
+const MOCK_PERIOD_FRAMES: usize = 1024;
 
 struct State {
     file: Option<String>,
@@ -202,6 +205,26 @@ impl Player for MockPlayer {
         }
     }
 
+    /// Silence at the real pace, until the listener goes away.
+    fn listen_live(&self) -> Option<LiveStream> {
+        if self.state.lock().unwrap().mode != Mode::Capture {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let period = vec![0i16; MOCK_PERIOD_FRAMES * MOCK_CHANNELS as usize];
+            let pace = Duration::from_secs_f64(MOCK_PERIOD_FRAMES as f64 / MOCK_RATE as f64);
+            while tx.send(period.clone()).is_ok() {
+                thread::sleep(pace);
+            }
+        });
+        Some(LiveStream {
+            rate: MOCK_RATE,
+            channels: MOCK_CHANNELS,
+            rx,
+        })
+    }
+
     fn status(&self) -> PlayerStatus {
         let state = self.state.lock().unwrap();
         let position = state.elapsed_base
@@ -273,6 +296,18 @@ mod tests {
         let path = dir.path().join("song.mp3");
         fs::write(&path, b"fake audio").unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn live_sound_only_in_capture_mode() {
+        let player = MockPlayer::new();
+        assert!(player.listen_live().is_none());
+
+        player.set_mode(Mode::Capture);
+        let live = player.listen_live().unwrap();
+        assert_eq!((live.rate, live.channels), (MOCK_RATE, MOCK_CHANNELS));
+        let period = live.rx.recv().unwrap();
+        assert_eq!(period.len(), MOCK_PERIOD_FRAMES * MOCK_CHANNELS as usize);
     }
 
     #[test]

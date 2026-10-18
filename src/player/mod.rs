@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::capture::LiveStream;
+
 pub mod alsa_backend;
 pub mod device_watch;
 pub mod mock_backend;
@@ -160,6 +162,10 @@ pub trait Player: Send + Sync {
     /// Stops recording and finishes the file. Returns once the file is
     /// complete on disk.
     fn stop_recording(&self);
+
+    /// A copy of the live captured sound for a network listener. `None`
+    /// outside Capture mode or while no capture card is open.
+    fn listen_live(&self) -> Option<LiveStream>;
 
     fn status(&self) -> PlayerStatus;
 }

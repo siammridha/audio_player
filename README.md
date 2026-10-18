@@ -60,6 +60,15 @@ restart. In Capture mode:
 - A recording stops on its own (and is kept) when the disk has less than
   50 MB free, or when the capture card is unplugged. Its WAV header is
   updated every second, so the file stays playable after a power cut.
+- The sound can also be heard over the network at
+  `http://<device>:3000/api/capture/live.wav`, for example in VLC ("Open
+  Network Stream") or with `ffplay`. It's plain 16-bit WAV with no length,
+  so it plays until the stream ends. It keeps playing while recording, and
+  each listener gets their own copy; one that falls about a second behind
+  loses sound instead of slowing anything down. The stream ends when the
+  page leaves Capture mode, the card is unplugged, or another card is
+  picked; the player then has to reconnect. Outside Capture mode, or with
+  no card, the address answers 409.
 - The sleep timer is hidden and does nothing.
 
 Recordings can be deleted: swipe a `capture-...` row left to show a red
@@ -96,8 +105,9 @@ the page. Deleting the track that's loaded stops it first.
     recording stops.
 - `src/capture.rs` - Capture mode: a thread that reads the capture card,
   keeps the input level, hands the sound to the playback thread for live
-  listening (with a short output buffer so the delay stays small), and
-  writes the WAV file while recording.
+  listening (with a short output buffer so the delay stays small), gives a
+  copy to each network listener of `/api/capture/live.wav`, and writes the
+  WAV file while recording.
 - `src/state_store.rs` - saves/loads the `STATE_FILE` JSON snapshot (track,
   position, volume, loop, play/pause) used to restore playback after a
   restart. Saved on every play/toggle/restart/loop/volume change, and every
@@ -123,9 +133,11 @@ the page. Deleting the track that's loaded stops it first.
   `/api/volume`, `/api/sleep-timer`, `/api/sleep-timer/cancel`,
   `/api/devices`, `/api/output-device`, `/api/mode`,
   `/api/capture-devices`, `/api/capture-device`, `/api/record/start`,
-  `/api/record/stop`, `/api/delete`, `/api/events`), plus the
-  PWA files (`/manifest.webmanifest`, `/sw.js`, `/icon-192.png`,
-  `/icon-512.png`).
+  `/api/record/stop`, `/api/delete`, `/api/events`,
+  `/api/capture/live.wav`), plus the PWA files (`/manifest.webmanifest`,
+  `/sw.js`, `/icon-192.png`, `/icon-512.png`). Like `/api/events`, the live
+  WAV stream is served from `main.rs` on its own thread; `http.rs` only
+  answers it with 409 when there's nothing to stream.
 - `src/events.rs` - pushes updates to every open page over
   `GET /api/events` (server-sent events), so the page never polls. There
   are four events, each carrying the same JSON as its GET endpoint:

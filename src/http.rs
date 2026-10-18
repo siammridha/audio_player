@@ -274,6 +274,10 @@ fn route(state: &AppState, method: &str, path: &str, body: &[u8]) -> Response {
             status_response(state)
         }
 
+        // A live stream is served by `main.rs`; this only answers when
+        // there isn't one.
+        ("GET", "/api/capture/live.wav") => Response::conflict("no live capture"),
+
         ("POST", "/api/delete") => {
             let Ok(req) = serde_json::from_slice::<PlayRequest>(body) else {
                 return Response::bad_request("expected { \"file\": \"...\" }");
@@ -723,6 +727,13 @@ mod tests {
     fn mode_rejects_bad_body() {
         let (state, _dir) = test_state();
         assert_eq!(post(&state, "/api/mode", br#"{"mode":"nope"}"#).status, 400);
+    }
+
+    #[test]
+    fn live_capture_without_a_stream_is_refused() {
+        let (state, _dir) = test_state();
+        let resp = handle(&state, "GET", "/api/capture/live.wav", b"");
+        assert_eq!(resp.status, 409);
     }
 
     #[test]

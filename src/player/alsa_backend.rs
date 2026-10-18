@@ -381,6 +381,10 @@ impl Player for AlsaPlayer {
         }
     }
 
+    fn listen_live(&self) -> Option<capture::LiveStream> {
+        self.capture.lock().unwrap().as_ref()?.listen()
+    }
+
     fn status(&self) -> PlayerStatus {
         let device_choice = self.capture_choice.lock().unwrap().clone();
         let session = self.capture.lock().unwrap();

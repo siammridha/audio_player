@@ -214,6 +214,16 @@ fn worker(server: Arc<Server>, state: Arc<http::AppState>) {
             continue;
         }
 
+        // Without a live stream this falls through to `http::handle`, which
+        // answers 409.
+        if method == "GET"
+            && url.split('?').next() == Some("/api/capture/live.wav")
+            && let Some(live) = state.player.listen_live()
+        {
+            std::thread::spawn(move || stream_live(request.into_writer(), live));
+            continue;
+        }
+
         let mut body = Vec::new();
         let _ = request.as_reader().read_to_end(&mut body);
 
@@ -227,6 +237,15 @@ fn worker(server: Arc<Server>, state: Arc<http::AppState>) {
             .with_header(content_type);
         let _ = request.respond(http_response);
     }
+}
+
+fn stream_live(mut out: Box<dyn Write + Send>, live: capture::LiveStream) {
+    // No length is sent, so the player reads until the connection closes.
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if out.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = live.write_wav(&mut out);
 }
 
 fn stream_events(mut out: Box<dyn Write + Send>, events: std::sync::mpsc::Receiver<String>) {
