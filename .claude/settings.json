@@ -1,6 +1,4 @@
 {
-  "enabledPlugins": {
-    "ponytail@ponytail": false
-  },
-  "remoteControlAtStartup": false
+  "remoteControlAtStartup": false,
+  "autoCompactWindow": 200000
 }
